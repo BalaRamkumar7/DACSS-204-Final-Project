@@ -1,0 +1,334 @@
+---
+title: "Portfolio Project: Does Fourth-Down Aggressiveness Win Football Games?"
+subtitle: "Portfolio Project"
+author: "Bala Ramkumar - "
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  github_document:
+    toc: true
+    html_preview: true
+  html_document:
+    theme: flatly
+    toc: true
+    toc_float: true
+    code_folding: hide
+---
+
+```{r setup, include=FALSE}
+is_web_page <- knitr::pandoc_to(c("html", "html4", "html5"))  # FALSE when knitting to .md
+
+knitr::opts_chunk$set(echo = is_web_page,   # code hidden in the .md, foldable in the HTML page
+                      message = FALSE, warning = FALSE,
+                      fig.align = if (is_web_page) "center" else "default", fig.width = 8, fig.height = 4.5, dpi = 150)
+
+library(nflreadr)
+library(dplyr)
+library(ggplot2)
+library(broom)
+library(knitr)
+
+# Shared look for every plot
+blue  <- "#2E6DB4"
+red   <- "#C8553D"
+grey  <- "#9AA5B1"
+theme_set(
+  theme_minimal(base_size = 13) +
+    theme(plot.title = element_text(face = "bold"),
+          plot.subtitle = element_text(color = "grey35"),
+          panel.grid.minor = element_blank())
+)
+```
+
+```{css, echo=FALSE, eval=knitr::pandoc_to(c("html", "html4", "html5"))}
+h1 { color: #2E6DB4; font-weight: 700; margin-top: 40px; }
+h3 { color: #333333; }
+.callout { background: #F2F6FB; border-left: 5px solid #2E6DB4;
+           padding: 12px 18px; margin: 18px 0; border-radius: 4px; }
+table { font-size: 15px; }
+```
+
+```{r data, cache=TRUE}
+seasons <- 2018:2025
+
+pbp   <- load_pbp(seasons)
+sched <- load_schedules(seasons)
+
+# ---- IV: go-for-it rate on neutral fourth downs ----
+fourth <- pbp %>%
+  filter(season_type == "REG", down == 4, !is.na(posteam),
+         play_type %in% c("run", "pass", "punt", "field_goal")) %>%
+  mutate(went_for_it = play_type %in% c("run", "pass"),
+         neutral     = wp >= 0.10 & wp <= 0.90 & half_seconds_remaining > 120)
+
+iv <- fourth %>%
+  filter(neutral) %>%
+  group_by(season, team = posteam) %>%
+  summarise(neutral_fourths = n(),
+            go_rate  = mean(went_for_it),
+            avg_togo = mean(ydstogo),
+            .groups = "drop") %>%
+  group_by(season) %>%
+  mutate(league_go_rate  = mean(go_rate),
+         go_rate_vs_norm = (go_rate - league_go_rate) * 100,   # percentage points
+         style = if_else(go_rate_vs_norm > 0, "Aggressive", "Conservative")) %>%
+  ungroup()
+
+# ---- DV: regular-season win percentage ----
+games <- sched %>% filter(game_type == "REG", !is.na(result))
+
+dv <- bind_rows(
+  games %>% transmute(season, team = home_team, pf = home_score, pa = away_score),
+  games %>% transmute(season, team = away_team, pf = away_score, pa = home_score)
+) %>%
+  mutate(team = if_else(team == "OAK", "LV", team),
+         win  = case_when(pf > pa ~ 1, pf < pa ~ 0, TRUE ~ 0.5)) %>%
+  group_by(season, team) %>%
+  summarise(games = n(), win_pct = mean(win), .groups = "drop")
+
+# ---- Control: team quality = net EPA per play on downs 1-3 ----
+early <- pbp %>%
+  filter(season_type == "REG", down %in% 1:3,
+         play_type %in% c("run", "pass"), !is.na(epa))
+
+off <- early %>% group_by(season, team = posteam) %>% summarise(off_epa = mean(epa), .groups = "drop")
+def <- early %>% group_by(season, team = defteam) %>% summarise(def_epa = mean(epa), .groups = "drop")
+
+ts <- iv %>%
+  inner_join(dv,  by = c("season", "team")) %>%
+  left_join(off, by = c("season", "team")) %>%
+  left_join(def, by = c("season", "team")) %>%
+  mutate(net_epa = off_epa - def_epa)
+```
+
+```{r helpers}
+# Small helpers for clean tables and inline numbers
+pct  <- function(x, d = 1) paste0(formatC(100 * x, format = "f", digits = d), "%")
+num  <- function(x, d = 3) formatC(x, format = "f", digits = d)
+pval <- function(p) ifelse(p < 0.001, "< 0.001", formatC(p, format = "f", digits = 3))
+
+model_summary <- function(m) {
+  g <- glance(m)
+  data.frame(Metric = c("R²", "Adjusted R²", "F statistic", "Model p-value", "Observations"),
+             Value  = c(num(g$r.squared), num(g$adj.r.squared), num(g$statistic, 1),
+                        pval(g$p.value), g$nobs))
+}
+
+coef_table <- function(m, labels) {
+  tidy(m) %>%
+    mutate(term = labels[term],
+           estimate = num(estimate, 4), std.error = num(std.error, 4),
+           p.value = pval(p.value)) %>%
+    select(Variable = term, Coefficient = estimate, `Std. Error` = std.error, `P-Value` = p.value)
+}
+
+labels <- c("(Intercept)"     = "Intercept",
+            "go_rate_vs_norm" = "Go-for-it rate vs. league norm (pct. pts.)",
+            "net_epa"         = "Team quality (net EPA/play, downs 1-3)",
+            "avg_togo"        = "Avg. yards to go on 4th down")
+```
+
+# Introduction
+
+Over the past decade, NFL analytics departments have argued that coaches punt and kick field goals far too often, and that going for it on fourth down is usually worth more in expected points. Dan Campbell and his Detroit Lions are the most prominent example of this. Other coaches have listened too, as league-wide go-for-it rates have nearly doubled since 2018. But does being more aggressive than everyone else actually translate into winning more games?
+
+This project uses play-by-play and schedule data from nflverse ([github.com/nflverse/nflverse-data](https://github.com/nflverse/nflverse-data)), an open-source project that publishes NFL data going back to 1999. The play-by-play data has one row per play, including the down, the play type, the win probability at the snap and the expected points added (EPA) on the play. The schedules data has one row per game with final scores. I loaded the `r min(seasons)`-`r max(seasons)` regular seasons in R with the `nflreadr` package and combined them into one row per team-season, for `r nrow(ts)` team-seasons.
+
+> **Hypothesis:** Teams that go for it on fourth down more often than the league norm win a higher share of their games than conservative teams, even after accounting for team quality.
+
+The worry with a simple comparison is that good teams may go for it more simply because they are good. A strong offense faces more short fourth downs and converts them more often, so its coach has more reason to keep the offense on the field. That's why the analysis controls for team quality.
+
+**Variables Used:**
+
+**Dependent Variable**
+
+- **Win percentage:** the share of regular-season games a team won (ties count as half a win).
+
+**Independent Variable**
+
+- **Go-for-it rate vs. the league norm:** the percentage of fourth downs on which a team ran or passed instead of punting or kicking a field goal, minus that season's league average (in percentage points). Only neutral situations are counted, because the team's win probability was between 10% and 90%, and more than two minutes remained in the half. This removes desperation fourth downs, where losing teams go for it because they have no other choice. Teams above the norm are labeled "Aggressive" and teams below it "Conservative".
+
+**Control Variables**
+
+- **Team quality:** offensive EPA per play minus defensive EPA per play allowed, on downs 1-3 only. Leaving out fourth downs keeps this measure separate from the IV.
+- **Average yards to go on fourth down:** teams that face shorter fourth downs have easier decisions to go for it.
+
+# Data Visualizations
+
+### Independent Variable: Fourth-Down Aggressiveness
+
+```{r iv-plots, fig.height=4}
+ggplot(ts, aes(x = go_rate * 100)) +
+  geom_histogram(binwidth = 2.5, fill = blue, color = "white") +
+  labs(title = "How often teams go for it on fourth down",
+       subtitle = "Neutral situations, NFL team-seasons 2018-2025",
+       x = "Go-for-it rate (%)", y = "Team-seasons")
+```
+
+The typical team went for it on `r pct(median(ts$go_rate))` of neutral fourth downs (mean `r pct(mean(ts$go_rate))`, SD `r num(sd(ts$go_rate) * 100, 1)` points). The distribution is skewed right, as a small group of teams went for it on 25-32% of their fourth downs.
+
+```{r norm-plot, fig.height=4}
+ggplot(ts, aes(x = factor(season), y = go_rate * 100)) +
+  geom_boxplot(fill = blue, alpha = 0.55, outlier.color = blue) +
+  stat_summary(aes(group = 1), fun = mean, geom = "line", color = red, linewidth = 1) +
+  stat_summary(fun = mean, geom = "point", color = red, size = 2.5) +
+  labs(title = "How often each team goes for it each season",
+       subtitle = "Red line = league-average go-for-it rate each season",
+       x = "Season", y = "Go-for-it rate (%)")
+```
+
+The league average rose from `r pct(min(ts$league_go_rate))` in 2018 to `r pct(ts$league_go_rate[ts$season == 2025][1])` in 2025. A 15% go-for-it rate was aggressive in 2018 and below average in 2025, so each team is compared to the average for its own season. By that measure, `r sum(ts$style == "Aggressive")` team-seasons were aggressive and `r sum(ts$style == "Conservative")` were conservative.
+
+### Dependent Variable: Win Percentage
+
+```{r dv-plot, fig.height=4}
+ggplot(ts, aes(x = win_pct)) +
+  geom_histogram(binwidth = 0.0625, fill = red, color = "white") +
+  scale_x_continuous(labels = scales::percent) +
+  labs(title = "Distribution of regular-season win percentage",
+       subtitle = "NFL team-seasons 2018-2025",
+       x = "Win percentage", y = "Team-seasons")
+```
+
+Win percentage averages exactly `r pct(mean(ts$win_pct))`, because every win is someone else's loss. It ranges from `r pct(min(ts$win_pct))` to `r pct(max(ts$win_pct))` (SD `r num(sd(ts$win_pct) * 100, 1)` points).
+
+```{r desc-table}
+desc <- function(x, name, scale = 1) {
+  x <- x * scale
+  r <- function(v) round(v, 2) + 0
+  data.frame(Variable = name, Mean = num(r(mean(x)), 2), SD = num(sd(x), 2),
+             Min = num(min(x), 2), Median = num(median(x), 2), Max = num(max(x), 2))
+}
+bind_rows(
+  desc(ts$go_rate, "Go-for-it rate (%)", 100),
+  desc(ts$go_rate_vs_norm, "Go-for-it rate vs. norm (pct. pts.)"),
+  desc(ts$win_pct, "Win percentage (%)", 100),
+  desc(ts$net_epa, "Net EPA/play (downs 1-3)"),
+  desc(ts$avg_togo, "Avg. yards to go on 4th down")
+) %>% kable(caption = "Summary statistics (n = 256 team-seasons)", align = "lrrrrr")
+```
+
+### Aggressiveness vs. Win Percentage
+
+```{r iv-dv-plots, fig.width=10, fig.height=4.5}
+p1 <- ggplot(ts, aes(x = style, y = win_pct, fill = style)) +
+  geom_boxplot(alpha = 0.8, width = 0.55, show.legend = FALSE) +
+  scale_fill_manual(values = c(Aggressive = blue, Conservative = grey)) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(title = "Win % by fourth-down style", x = NULL, y = "Win percentage")
+
+p2 <- ggplot(ts, aes(x = go_rate_vs_norm, y = win_pct)) +
+  geom_point(color = blue, alpha = 0.55, size = 2) +
+  geom_smooth(method = "lm", color = red, fill = red, alpha = 0.15) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey50") +
+  scale_y_continuous(labels = scales::percent) +
+  labs(title = "Win % by aggressiveness",
+       x = "Go-for-it rate vs. league norm (pct. pts.)", y = NULL)
+
+has_patchwork <- requireNamespace("patchwork", quietly = TRUE)
+if (has_patchwork) {
+  library(patchwork); p1 + p2 + plot_layout(widths = c(1, 2))
+} else {
+  print(p1); print(p2)
+}
+```
+
+Aggressive teams won `r pct(mean(ts$win_pct[ts$style == "Aggressive"]))` of their games on average, compared with `r pct(mean(ts$win_pct[ts$style == "Conservative"]))` for conservative teams. The scatter plot shows a slight upward trend, but the points are widely spread around the line.
+
+### Control Variable: Team Quality
+
+```{r control-plot}
+ggplot(ts, aes(x = net_epa, y = go_rate_vs_norm, color = win_pct)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+  geom_point(size = 2.4, alpha = 0.85) +
+  geom_smooth(method = "lm", color = "grey20", se = FALSE, linewidth = 0.8) +
+  scale_color_gradient2(low = red, mid = "grey85", high = blue, midpoint = 0.5,
+                        labels = scales::percent, name = "Win %") +
+  labs(title = "Better teams go for it a little more often",
+       subtitle = "Each point is one team-season",
+       x = "Team quality (net EPA per play, downs 1-3)",
+       y = "Go-for-it rate vs. norm (pct. pts.)")
+```
+
+Team quality is positively correlated with aggressiveness (r = `r num(cor(ts$net_epa, ts$go_rate_vs_norm), 2)`), and it is very strongly correlated with winning (r = `r num(cor(ts$net_epa, ts$win_pct), 2)`). The colors show that almost all of the variation in win percentage runs left to right (team quality), not up and down (aggressiveness). That pattern is exactly the confounding the hypothesis has to get past.
+
+# Statistical Modeling
+
+```{r models}
+t_res <- t.test(win_pct ~ style, data = ts)
+m1 <- lm(win_pct ~ go_rate_vs_norm, data = ts)
+m2 <- lm(win_pct ~ go_rate_vs_norm + net_epa + avg_togo, data = ts)
+b1 <- tidy(m1) %>% filter(term == "go_rate_vs_norm")
+b2 <- tidy(m2) %>% filter(term == "go_rate_vs_norm")
+```
+
+### Difference in Means (Welch Two-Sample t-test)
+
+```{r ttest-table}
+data.frame(
+  Group = c("Aggressive", "Conservative"),
+  `Team-seasons` = as.vector(table(ts$style)[c("Aggressive", "Conservative")]),
+  `Mean win %` = pct(t_res$estimate[c(1, 2)]),
+  check.names = FALSE
+) %>% kable(align = "lrr")
+```
+
+The `r num((t_res$estimate[1] - t_res$estimate[2]) * 100, 1)`-point gap (t = `r num(t_res$statistic, 2)`, p = `r pval(t_res$p.value)`) is not statistically significant. Splitting teams into two groups is a blunt measure, though, so the regressions below use the full continuous IV.
+
+---
+
+### Linear Regression (IV Only)
+
+```{r m1-tables}
+kable(model_summary(m1), caption = "Model summary", align = "lr")
+kable(coef_table(m1, labels), caption = "Coefficients and p-values", align = "lrrr")
+```
+
+On its own, aggressiveness is a statistically significant predictor of winning (p = `r pval(b1$p.value)`). Each percentage point above the league norm goes with about `r num(b1$estimate * 100, 2)` points of win percentage. For a team 10 points above the norm, that's roughly `r num(b1$estimate * 10 * 17, 1)` extra wins over a 17-game season. But aggressiveness explains only `r pct(glance(m1)$r.squared)` of the variation in win percentage.
+
+---
+
+### Linear Regression (With Controls)
+
+```{r m2-tables}
+kable(model_summary(m2), caption = "Model summary", align = "lr")
+kable(coef_table(m2, labels), caption = "Coefficients and p-values", align = "lrrr")
+```
+
+After adding team quality and average yards to go, R² jumps from `r num(glance(m1)$r.squared)` to `r num(glance(m2)$r.squared)`. The aggressiveness coefficient drops to `r num(b2$estimate * 100, 2)` points and is no longer significant (p = `r pval(b2$p.value)`). Team quality does nearly all the work: each 0.1 increase in net EPA per play is worth about `r num(coef(m2)["net_epa"] * 0.1 * 100, 1)` points of win percentage.
+
+```{r coef-plot, fig.height=3.2}
+bind_rows(
+  tidy(m1, conf.int = TRUE) %>% mutate(model = "IV only"),
+  tidy(m2, conf.int = TRUE) %>% mutate(model = "With controls")
+) %>%
+  filter(term == "go_rate_vs_norm") %>%
+  mutate(model = factor(model, levels = c("With controls", "IV only"))) %>%
+  ggplot(aes(x = estimate * 100, y = model, color = model)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey50") +
+  geom_errorbarh(aes(xmin = conf.low * 100, xmax = conf.high * 100), height = 0.15, linewidth = 1) +
+  geom_point(size = 4) +
+  scale_color_manual(values = c("IV only" = red, "With controls" = blue), guide = "none") +
+  labs(title = "Controlling for team quality erases the effect",
+       subtitle = "Coefficient on go-for-it rate vs. norm, with 95% confidence intervals",
+       x = "Change in win % per 1 pct. pt. more aggressive", y = NULL)
+```
+
+# Summary and Conclusion
+
+I hypothesized that teams that go for it on fourth down more often than the league norm win a higher share of their games, even after accounting for team quality. The results do not support the hypothesis. On their own, aggressive teams do win more often: the bivariate regression shows a small but significant positive relationship. But that relationship disappears once team quality is in the model. Better teams tend to be more aggressive, and better teams win. Once you compare teams of similar quality, going for it more often than the league norm isn't associated with a meaningfully different win percentage. The controlled model explains about `r round(100 * glance(m2)$r.squared)`% of the variation in win percentage, almost all of it from team quality.
+
+This doesn't mean going for it is a bad decision. Each fourth-down decision affects only a handful of plays per game, so even a correct, positive-value strategy would add only a fraction of a win per season. An effect that small is very hard to detect against everything else that decides a season.
+
+### Limitations & Future Considerations
+
+**Win percentage is a blunt outcome:** A season is only 16-17 games, and fourth-down decisions make up a tiny share of the plays. A better next step is to measure the win probability each team gains or loses on its fourth-down plays (win probability added, which is in the play-by-play data). That would test the decisions directly instead of relying on the season record.
+
+**Aggressiveness isn't the same as good decision-making:** A team can go for it often in bad spots, like 4th-and-8 at its own 30, or rarely but only in the right spots. A stronger IV would compare each decision with what a fourth-down model recommends, such as the one in the nflverse `nfl4th` package.
+
+**Possible reverse causation and overlap:** Coaches may get more aggressive because they trust a strong offense. And an offense that knows it may use fourth down can play differently on third down, which could feed into the team-quality measure. Year-to-year models (for example, whether a change in aggressiveness predicts a change in wins for the same team) or a coach-level analysis could help separate these effects.
+
+**Sample size:** With `r nrow(ts)` team-seasons, the study can detect only fairly large effects. Adding earlier seasons would help, but fourth-down norms were very different before 2018.
+
+---
+
+*Data: nflverse play-by-play and schedules, accessed with the `nflreadr` R package (Ho & Carl), [github.com/nflverse/nflverse-data](https://github.com/nflverse/nflverse-data). Win probability and EPA values come from the nflfastR models included in the play-by-play data.*
